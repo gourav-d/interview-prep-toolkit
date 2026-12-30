@@ -7502,6 +7502,289 @@ interviewerTips:'Ask: When a team built something they should have bought, what 
 redFlags:'Always builds (NIH syndrome). Never considers TCO. No example. Cannot define what makes something a "core differentiator."',
 tags:['behavioral','leadership','architecture','decision-making']},
 
+// Bulkhead + AI/ML new questions
+{id:'lld-004',category:'lld',level:'senior',title:'Implement Bulkhead Pattern in C# with Polly',type:'coding',
+question:`Implement the Bulkhead pattern in C# using Polly. Show thread-pool isolation for two downstream services (Payment and Inventory) so that one slow service cannot exhaust resources for the other. Include the fallback for when the bulkhead is full.`,
+answer:{
+  summary:'Bulkhead isolates execution resource pools per downstream service. Polly v8 uses AddConcurrencyLimiter(). Payment gets max 20 concurrent calls; Inventory gets max 10. When pool is full, callers get BulkheadRejectedException immediately — fast fail, not timeout.',
+  keyPoints:[
+    'Without bulkhead: Inventory hangs for 30s per call → all 200 thread-pool threads stuck on Inventory → Payment calls queue up → entire app unresponsive',
+    'Polly v8: AddConcurrencyLimiter(permitLimit: 20, queueLimit: 5) — 20 concurrent, 5 queued, rest rejected immediately',
+    'Each downstream service gets its OWN pipeline — isolation is the point. Shared pipeline defeats the purpose.',
+    'BulkheadRejectedException (Polly v7) / IsolationException → trigger fallback: return cached data, return 503 with Retry-After header',
+    'Combine with Circuit Breaker: pipeline order = Timeout → Retry → CircuitBreaker → ConcurrencyLimiter (innermost)'
+  ],
+  followups:[{q:'What is the difference between bulkhead queue limit and permit limit?',a:'permitLimit: max concurrent executions right now. queueLimit: how many callers can wait in line when all permits are taken. When queue is full too → reject immediately. Set queueLimit=0 for pure fail-fast bulkhead (no waiting at all).'}]
+},
+rubric:{
+  basic:'Knows bulkhead isolates resources per service.',
+  good:'Shows separate pipelines per service, handles rejection, explains permit vs queue limit.',
+  exceptional:'Combines with circuit breaker in correct order, discusses thread vs connection pool isolation, monitors bulkhead metrics via OnRejected callback.'
+},
+interviewerTips:'Ask: What pool size for Payment service? Should it match your thread pool size? (No — much smaller. Bulkhead works by allowing fewer concurrent calls than you have threads, leaving threads free for other services.)',
+redFlags:'Uses one shared bulkhead for all services. No rejection handler. Confuses bulkhead with rate limiter.',
+tags:['lld','resilience','polly','dotnet'],
+deepDive:{
+  requirements:[
+    'How many downstream services need isolation? (Each gets its own bulkhead)',
+    'What is the max acceptable concurrency per service? (Based on downstream capacity)',
+    'Fail fast or allow queuing when pool is full? (queueLimit=0 vs queueLimit=N)',
+    'What is the fallback when bulkhead is full? (Cached response, 503, circuit open?)',
+    'Should bulkhead be per-tenant or global? (High-volume tenant could saturate global bulkhead)'
+  ],
+  capacity:`Per-service sizing rule:
+  permitLimit = downstream_max_concurrent_capacity × 0.8   (leave 20% headroom)
+  queueLimit  = permitLimit × 0.5                          (short queue or 0 for fail-fast)
+
+  Example: Payment API can handle 25 concurrent → permitLimit=20, queueLimit=10
+  Example: Inventory service SLA is p99 < 500ms → set Timeout < 500ms inside bulkhead
+
+  Thread math: without bulkhead, 200 thread-pool threads × 30s Inventory hang =
+  all threads exhausted in ~7 seconds of moderate traffic.`,
+  eli5:`Imagine a hospital with 3 departments: Emergency, Surgery, Radiology. Without bulkheads, if Radiology is overwhelmed, they steal staff from Emergency and Surgery — now all three are broken. With bulkheads: each department has its own dedicated staff count. Radiology overwhelmed = Radiology slow. Emergency still runs at full speed.
+
+In .NET terms: each downstream HTTP client has a semaphore that limits concurrent calls. Inventory's semaphore is full → Inventory callers get rejected immediately → their threads are freed → Payment calls proceed normally.`,
+  analogy:`🚢 Ship bulkheads: watertight compartments. One compartment floods → ship stays afloat. Without compartments: one hole sinks the whole ship. Same principle: one slow service isolated → rest of app stays healthy.`,
+  walkthrough:[
+    `STEP 1 — Identify isolation boundaries: each distinct downstream service gets its own ResiliencePipeline. Payment, Inventory, EmailService = three separate pipelines.`,
+    `STEP 2 — Configure per-service pipeline with Polly v8:
+\`\`\`csharp
+// In Program.cs / Startup:
+builder.Services.AddHttpClient<IPaymentClient, PaymentClient>()
+    .AddResilienceHandler("payment-pipeline", pipeline => {
+        // Innermost: concurrency limiter (bulkhead)
+        pipeline.AddConcurrencyLimiter(new ConcurrencyLimiterOptions {
+            PermitLimit = 20,       // max 20 concurrent payment calls
+            QueueLimit  = 5         // 5 can wait; beyond that = instant reject
+        });
+        // Circuit breaker wraps bulkhead
+        pipeline.AddCircuitBreaker(new CircuitBreakerStrategyOptions {
+            FailureRatio     = 0.5,
+            MinimumThroughput = 10,
+            BreakDuration    = TimeSpan.FromSeconds(30)
+        });
+        // Retry wraps circuit breaker
+        pipeline.AddRetry(new RetryStrategyOptions {
+            MaxRetryAttempts = 2,
+            Delay            = TimeSpan.FromMilliseconds(100)
+        });
+        // Timeout is outermost
+        pipeline.AddTimeout(TimeSpan.FromSeconds(5));
+    });
+
+builder.Services.AddHttpClient<IInventoryClient, InventoryClient>()
+    .AddResilienceHandler("inventory-pipeline", pipeline => {
+        pipeline.AddConcurrencyLimiter(new ConcurrencyLimiterOptions {
+            PermitLimit = 10,   // inventory gets smaller pool — lower capacity
+            QueueLimit  = 0     // fail fast — no queuing for inventory
+        });
+        pipeline.AddTimeout(TimeSpan.FromSeconds(2));
+    });
+\`\`\``,
+    `STEP 3 — Handle rejection with fallback:
+\`\`\`csharp
+// Add fallback OUTSIDE the pipeline (wraps everything):
+pipeline.AddFallback(new FallbackStrategyOptions<HttpResponseMessage> {
+    ShouldHandle = new PredicateBuilder<HttpResponseMessage>()
+        .Handle<IsolationException>()      // bulkhead full (Polly v8)
+        .Handle<BrokenCircuitException>(), // circuit open
+    FallbackAction = args => {
+        // Option A: return cached last-known response
+        var cached = _cache.GetOrDefault<HttpResponseMessage>("inventory-fallback");
+        if (cached != null) return ValueTask.FromResult(Outcome.FromResult(cached));
+
+        // Option B: return 503 with Retry-After
+        var resp = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        resp.Headers.Add("Retry-After", "10");
+        return ValueTask.FromResult(Outcome.FromResult(resp));
+    },
+    OnFallback = args => {
+        _logger.LogWarning("Bulkhead full or circuit open for Inventory. Reason: {Reason}",
+            args.Outcome.Exception?.GetType().Name);
+        return ValueTask.CompletedTask;
+    }
+});
+\`\`\``,
+    `STEP 4 — Monitor bulkhead saturation (alert before it becomes a problem):
+\`\`\`csharp
+// Polly v8: hook into pipeline events
+pipeline.AddConcurrencyLimiter(new ConcurrencyLimiterOptions {
+    PermitLimit = 20,
+    QueueLimit  = 5,
+    OnQueueFull = args => {
+        // This fires when queue is full and a request is being rejected
+        _metrics.IncrementCounter("bulkhead.rejected",
+            new[] { ("service", "payment") });
+
+        // Alert: if rejection rate > 5% in 1min → bulkhead may be undersized
+        // or downstream is degraded
+        return ValueTask.CompletedTask;
+    }
+});
+\`\`\``,
+    `STEP 5 — Tune based on production data:
+    - Start: permitLimit = current_avg_concurrent × 2 (conservative)
+    - Monitor: OnQueueFull fire rate. If > 1% of requests → increase permitLimit or fix downstream latency
+    - If permitLimit is always under 50% used → downstream is healthy; bulkhead is working as safety net
+    - Use dotnet-counters or App Insights custom metrics: "bulkhead.active_permits", "bulkhead.rejected_per_min"`
+  ],
+  edgeCases:`Per-tenant bulkhead: one large enterprise tenant sending 10x traffic can exhaust global bulkhead,
+degrading all other tenants. Solution: per-tenant ConcurrencyLimiter keyed by tenant ID in a
+ConcurrentDictionary<string, ResiliencePipeline>. Lazy-create on first request per tenant.
+
+Thread pool vs connection pool isolation: Polly bulkhead = semaphore over async calls (thread-pool isolation).
+For DB connections: also set Max Pool Size per downstream DB in the connection string — this is
+connection-pool-level bulkhead, complementary.
+
+Bulkhead with async vs sync code: Polly's ConcurrencyLimiter works with async/await.
+Never use Parallel.ForEach inside a bulkhead-protected method — it creates threads outside the limiter.`,
+  keyTerms:[
+    {term:'PermitLimit',def:'Max concurrent executions allowed through the bulkhead at one time.'},
+    {term:'QueueLimit',def:'How many additional callers can wait when all permits are taken. Set to 0 for pure fail-fast.'},
+    {term:'IsolationException',def:'Polly v8 exception thrown when bulkhead is full and queue limit is also reached.'},
+    {term:'Shed Load',def:'Deliberately rejecting requests (via bulkhead/rate-limiter) to protect the system from cascading failure. Fail fast is better than hanging.'},
+    {term:'Blast Radius',def:'Which services are affected when one fails. Bulkhead limits blast radius to one service\'s resource pool.'}
+  ],
+  whyItMatters:`Cascading failures kill distributed systems. Circuit breaker stops calls to a failing service. Bulkhead stops a failing service from consuming ALL your resources. Together they are defense in depth. Senior engineers know both — and know that in a Kubernetes environment with auto-scaling, an undersized bulkhead is the first thing that fails under traffic spikes.`,
+  commonMistakes:`❌ One shared pipeline for all services — no isolation between them.
+❌ PermitLimit = thread pool size — defeats the purpose (all threads still used by one service).
+❌ No OnRejected/OnFallback handler — silent failures, impossible to debug.
+❌ Using bulkhead as a rate limiter — rate limiting is per time window; bulkhead is about concurrency. Different tools.
+❌ Not testing rejection path — only discover bulkhead_full behavior in production during an incident.`
+}},
+
+{id:'ai-012',category:'ai-ml',level:'senior',title:'Deploying an AI Agent to Production on Azure',type:'system-design',
+question:`You built an AI agent in .NET using Semantic Kernel. How do you deploy it to production on Azure? Walk through the deployment architecture, statefulness concerns, scaling, and observability.`,
+answer:{
+  summary:'AI agents should be stateless pods — all conversation state externalised to Redis or Cosmos DB. Deploy on Azure Container Apps (KEDA scale-to-zero for cost efficiency). Azure OpenAI provides the LLM endpoint. Instrument with OpenTelemetry: log every tool call, token count, and latency.',
+  keyPoints:[
+    'Stateless pods: agent itself holds no conversation state. Each request loads state from Redis (short-term) or Cosmos DB (long-term history). Enables horizontal scale and pod restarts without data loss.',
+    'Azure Container Apps: scale to zero when no requests (saves cost). KEDA scales on HTTP request rate or Service Bus queue depth. Managed identity for Azure OpenAI auth — no API keys in config.',
+    'Azure OpenAI endpoint: use PTU (Provisioned Throughput Units) for consistent latency at high load. Shared quota = rate-limited at peak. TPM (tokens per minute) is the capacity unit.',
+    'Observability: log every LLM call with: model, prompt tokens, completion tokens, latency, tool calls executed, finish reason. Alert on: token usage > 90% TPM, p99 latency > 5s, tool call error rate > 1%.',
+    'Secrets: Azure OpenAI key in Key Vault, accessed via Managed Identity. Never in appsettings.json or environment variables in plain text.'
+  ],
+  followups:[{q:'How do you handle Azure OpenAI rate limits (TPM/RPM) in production?',a:'Implement retry with exponential backoff on HTTP 429. Polly AddRetry with ShouldHandle for HttpStatusCode.TooManyRequests. For burst traffic: deploy in multiple Azure regions, use Azure APIM with round-robin across endpoints. Monitor token consumption via Azure Monitor; alert at 80% TPM to trigger capacity review.'}]
+},
+rubric:{
+  basic:'Knows stateless deployment, Azure OpenAI endpoint.',
+  good:'Externalizes state, uses managed identity, Container Apps with KEDA, monitors token usage.',
+  exceptional:'Discusses PTU vs shared quota tradeoffs, multi-region deployment for resilience, semantic caching to reduce token cost, streaming responses for UX.'
+},
+interviewerTips:'Ask: How do you reduce Azure OpenAI cost in production? (Semantic caching — cache embeddings of queries, return cached response for semantically similar queries. 30-60% cost reduction on FAQ-type agents.)',
+redFlags:'Stores conversation history in-memory on the pod. Hardcodes API key. No token usage monitoring. No scaling strategy.',
+tags:['ai-ml','azure','deployment','agents']},
+
+{id:'ai-013',category:'ai-ml',level:'senior',title:'AI Agent Memory Management',type:'conceptual',
+question:`Explain the different types of memory an AI agent needs. How do you implement short-term conversation memory, long-term knowledge memory, and episodic memory in a .NET agent? What happens when conversation history exceeds the context window?`,
+answer:{
+  summary:'Agents need three memory types: short-term (current conversation, in Redis), long-term (factual knowledge, in vector store), episodic (past conversations summarized, in Cosmos DB). Context window overflow is managed by sliding window, summarization, or selective retrieval.',
+  keyPoints:[
+    'Short-term memory: last N messages in conversation. Store in Redis with TTL (session expires after 30min idle). Load into prompt as ChatHistory on each call.',
+    'Long-term memory: indexed knowledge base (documents, policies, product info). Vector store (Azure AI Search). Retrieved via semantic search at query time — RAG pattern.',
+    'Episodic memory: past conversation summaries. After session ends, summarize and store in Cosmos DB keyed by userId. On next session, retrieve relevant past summaries as context.',
+    'Context window overflow: Sliding window (keep last N messages — loses early context). Summarization (LLM summarizes old messages into one paragraph — preserves gist). Selective retrieval (embed all messages, retrieve only relevant ones — most sophisticated).',
+    'Semantic Kernel in .NET: ISemanticTextMemory, VolatileMemoryStore (in-memory test), AzureAISearchMemoryStore (production). kernel.Memory.SaveInformationAsync() / SearchAsync().'
+  ],
+  followups:[{q:'What is the token cost of including full conversation history vs summarized?',a:'Full history: grows linearly with conversation length. 50-turn conversation at avg 200 tokens/turn = 10,000 tokens of history per request (at $0.01/1K tokens = $0.10/request, expensive at scale). Summarization: compress 50 turns to ~500 tokens of summary. 20x cost reduction. Trade-off: summary loses exact wording but preserves intent.'}]
+},
+rubric:{
+  basic:'Knows agents need conversation history. Knows context window has a limit.',
+  good:'Distinguishes three memory types, implements context overflow strategy, knows Redis for short-term.',
+  exceptional:'Implements episodic memory with summarization pipeline, discusses token cost tradeoffs, uses Semantic Kernel memory abstractions, implements selective retrieval via embedding similarity.'
+},
+interviewerTips:'Ask: How do you decide what to remember long-term vs forget? (Recency + relevance scoring. Important facts extracted by LLM, stored with embedding. Idle conversation discarded after session TTL.)',
+redFlags:'Passes entire conversation history on every request without bounding it. No strategy for context overflow. Treats all three memory types as the same thing.',
+tags:['ai-ml','agents','memory','semantic-kernel']},
+
+{id:'ai-014',category:'ai-ml',level:'senior',title:'A2A Protocol — Agent-to-Agent Communication',type:'conceptual',
+question:`What is the A2A (Agent-to-Agent) protocol? How does it differ from MCP (Model Context Protocol)? Walk through how two AI agents would discover each other and delegate a task using A2A.`,
+answer:{
+  summary:'A2A (Google, 2025) is an open protocol for AI agents to communicate across vendors and frameworks. MCP (Anthropic) connects LLMs to tools/resources. A2A connects agents to agents. An AgentCard (JSON at /.well-known/agent.json) advertises capabilities. Task delegation uses HTTP + Server-Sent Events for streaming.',
+  keyPoints:[
+    'MCP vs A2A: MCP = LLM ↔ Tool (how an agent uses a calculator, file system, database). A2A = Agent ↔ Agent (how an orchestrator delegates subtasks to specialist agents).',
+    'AgentCard: JSON file at /.well-known/agent.json. Describes: agent name, capabilities, skills, authentication required, endpoint URL. Discovery = GET /.well-known/agent.json.',
+    'Task lifecycle: Client sends POST /tasks with { id, message }. Agent streams progress via SSE (Server-Sent Events). Final response includes artifacts (files, structured data, text).',
+    'Authentication: A2A supports OAuth2, API keys, or no auth. Each agent specifies in AgentCard what it requires.',
+    'Practical .NET: Microsoft supports A2A in Semantic Kernel (AgentChannel abstraction). An orchestrator SK agent can delegate to any A2A-compliant specialist agent regardless of its underlying framework.'
+  ],
+  followups:[{q:'How does an orchestrator agent decide which specialist agent to delegate to?',a:'Three approaches: (1) Static routing — orchestrator knows specialist agents at config time (AgentCard URLs in appsettings). (2) Dynamic discovery — orchestrator queries an agent registry (like a service directory) to find agents with the right skill. (3) LLM-driven selection — orchestrator feeds AgentCards to LLM and asks it to pick the right agent for the subtask.'}]
+},
+rubric:{
+  basic:'Knows A2A is about agent communication. Can distinguish from MCP.',
+  good:'Explains AgentCard, task lifecycle, SSE streaming, A2A vs MCP clearly.',
+  exceptional:'Discusses Semantic Kernel A2A support, agent registry patterns, multi-agent orchestration topology (hierarchical vs flat), security (how to authorize inter-agent calls).'
+},
+interviewerTips:'Ask: Who publishes the A2A spec and who has adopted it? (Google proposed it in April 2025. Microsoft (Semantic Kernel), LangChain, CrewAI, and others adopted it. It is vendor-neutral.)',
+redFlags:'Confuses A2A with MCP. Cannot describe AgentCard. No concept of task streaming. Thinks agents just call each other\'s REST APIs ad-hoc.',
+tags:['ai-ml','agents','a2a','protocols']},
+
+{id:'ai-015',category:'ai-ml',level:'senior',title:'Semantic Kernel for .NET Developers',type:'conceptual',
+question:`What is Microsoft Semantic Kernel? Walk a .NET developer through its core concepts: Kernel, Plugins, Planners, and how it compares to building an agent manually with the Azure OpenAI SDK.`,
+answer:{
+  summary:'Semantic Kernel (SK) is Microsoft\'s open-source AI orchestration framework for .NET (also Python/Java). Abstracts LLM providers, provides plugin system for tool calling, and planners for auto-decomposing goals into steps. Saves 80% of boilerplate vs raw Azure OpenAI SDK for agentic workloads.',
+  keyPoints:[
+    'Kernel: the dependency injection container for AI. Register LLM provider (Azure OpenAI, OpenAI, local Ollama), plugins, memory, logging. All SK operations go through Kernel.',
+    'Plugin: a C# class with [KernelFunction] methods. SK auto-generates the JSON schema for tool calling. The LLM calls these as tools during agentic loops.',
+    'Planner: given a goal, automatically decomposes into steps using available plugins. FunctionCallingStepwisePlanner for multi-step. Handlebars planner for templated workflows.',
+    'Chat completion with auto tool invocation: kernel.InvokeAsync() with auto_invoke_kernel_functions=true — SK handles the ReAct loop automatically.',
+    'vs Raw SDK: Azure OpenAI SDK requires manual tool registration, manual loop (check finish_reason=tool_calls, call function, add result, re-submit). SK automates this loop.'
+  ],
+  followups:[{q:'How do you add your existing .NET service as a Semantic Kernel plugin?',a:'Create a class with methods annotated [KernelFunction] and [Description()]. SK uses the descriptions to generate tool schemas. Register: kernel.Plugins.AddFromType<OrderService>(). The LLM can now call GetOrderStatus, CancelOrder etc. as tools — no other changes to your service needed.'}]
+},
+rubric:{
+  basic:'Knows Semantic Kernel exists, is Microsoft\'s AI framework.',
+  good:'Explains Kernel, Plugin, Planner with concrete .NET examples. Knows it wraps Azure OpenAI SDK.',
+  exceptional:'Discusses Kernel builder pattern, Filters (pre/post hook for every function call), custom memory stores, process framework for durable multi-step workflows, telemetry integration.'
+},
+interviewerTips:'Ask: How do you add logging to every LLM call in Semantic Kernel? (IFunctionInvocationFilter — pre/post hook per function invocation. Logs prompt tokens, completion tokens, latency for every call.)',
+redFlags:'Cannot name any SK concept. Thinks it only does chat completion. Does not know about plugins/tool use.',
+tags:['ai-ml','semantic-kernel','dotnet','agents']},
+
+{id:'ai-016',category:'ai-ml',level:'senior',title:'MCP — Building a .NET Tool Server for Claude',type:'conceptual',
+question:`What is the Model Context Protocol (MCP)? How would you build an MCP server in .NET that exposes your company's internal APIs as tools for an AI agent (Claude, Semantic Kernel, etc.)?`,
+answer:{
+  summary:'MCP (Anthropic, 2024) standardizes how AI assistants connect to external tools and data sources. An MCP server exposes tools (functions), resources (data), and prompts. .NET MCP servers use the ModelContextProtocol NuGet package. Any MCP-compatible client (Claude, SK, Cursor) can use it without custom integration code.',
+  keyPoints:[
+    'MCP architecture: MCP Host (Claude Desktop, VS Code Copilot) ↔ MCP Client ↔ MCP Server (your .NET app). Server exposes: Tools (callable functions), Resources (read-only data), Prompts (templates).',
+    'Transport: stdio (local process, most common for desktop), HTTP+SSE (remote server for web agents). .NET package: ModelContextProtocol (official from Microsoft + Anthropic collaboration).',
+    'Tool definition in .NET: [McpServerTool] attribute on a method. Auto-generates JSON schema from parameters and XML docs. Register with builder.Services.AddMcpServer().',
+    'Resources: expose read-only data (databases, files, APIs) via IResource. The LLM can read them without calling a tool — lower token cost than fetching via tool call.',
+    'Security: MCP server runs locally or in a trusted environment. For remote MCP servers (HTTP), add auth middleware (Bearer token, API key). Never expose unauthenticated MCP over public internet.'
+  ],
+  followups:[{q:'How is MCP different from just building a REST API that the agent calls?',a:'REST API: agent (LLM) needs custom tool definition per API, format translation, error handling. MCP: standard protocol — any MCP-compatible client auto-discovers tools, resources, and prompts. Write once, works with Claude, Copilot, Cursor, Semantic Kernel, etc. MCP also supports streaming (SSE) and resource subscriptions natively.'}]
+},
+rubric:{
+  basic:'Knows MCP is a protocol for tool use. Knows Anthropic created it.',
+  good:'Explains Tool/Resource/Prompt distinction, .NET implementation with ModelContextProtocol package, transport options.',
+  exceptional:'Discusses stdio vs HTTP transport security model, resource subscriptions for real-time data, composing multiple MCP servers, MCP in Semantic Kernel via McpClientPlugin.'
+},
+interviewerTips:'Ask: How do you expose a SQL query capability via MCP without SQL injection risk? (Tool takes structured parameters, NOT raw SQL strings. Server validates params and constructs parameterized query. Never let LLM write raw SQL.)',
+redFlags:'Cannot distinguish MCP from a REST API. No security consideration. Thinks MCP only works with Claude.',
+tags:['ai-ml','mcp','dotnet','tools']},
+
+{id:'ai-017',category:'ai-ml',level:'senior',title:'Evaluating and Monitoring AI Agents in Production',type:'conceptual',
+question:`How do you evaluate an AI agent's quality before release and monitor it in production? What metrics do you track, and how do you detect when the agent is degrading or behaving unexpectedly?`,
+answer:{
+  summary:'Pre-release: golden dataset evals (automated LLM-as-judge + human review). Production: instrument every LLM call with tokens, latency, tool calls, finish reason. Alert on hallucination rate, refusal rate, tool error rate, and user satisfaction signals. Build a feedback loop.',
+  keyPoints:[
+    'Pre-release evals: 200+ golden input/output pairs. Metrics: task completion rate (did agent accomplish the goal?), faithfulness (answer grounded in context?), tool call accuracy (called the right tools with right args?). Run via RAGAS, LangFuse, or Azure AI Foundry eval.',
+    'Production metrics: per-request logging of model, input tokens, output tokens, latency, tool_calls[], finish_reason. Aggregate: p99 latency, token cost/request, tool error rate, refusal rate.',
+    'Hallucination detection: LLM-as-judge: a second cheap model (GPT-4o-mini) scores each response for groundedness. Alert if score drops below threshold.',
+    'Behavioral drift: compare daily metric snapshots. If task completion rate drops 5% week-over-week → model update changed behavior. Flag for human review.',
+    'User feedback signals: thumbs up/down, explicit "this is wrong" reports, session abandonment rate. Store correlated with trace ID for debugging.'
+  ],
+  followups:[{q:'How do you catch a prompt injection attack in production monitoring?',a:'Detect anomalies: agent takes unusual tool call sequence (e.g., calls send_email with an external address when that is not part of normal flow). Log and alert on: tool calls to unexpected destinations, tool call arguments containing unusual patterns (URLs in fields that should be IDs), spike in refusals (may indicate injection attempts that the model rejects).'}]
+},
+rubric:{
+  basic:'Knows evals exist, mentions human review.',
+  good:'Implements automated evals with golden dataset, monitors token cost and latency, uses LLM-as-judge.',
+  exceptional:'Implements behavioral drift detection, correlates user feedback to traces, uses Azure AI Foundry eval pipelines, A/B tests prompt changes against eval suite before deploy.'
+},
+interviewerTips:'Ask: How do you decide when to roll back a new model version? (Eval regression > 5% on golden dataset, or production hallucination rate increase, or user satisfaction drop detected within 24h of deploy.)',
+redFlags:'No evals — just manual testing. No production monitoring. Cannot define task completion rate. Treats AI reliability the same as traditional software reliability.',
+tags:['ai-ml','evaluation','monitoring','agents']},
+
 ]; // end QUESTIONS
 
 // ═══ APP STATE ═══════════════════════════════════════════════════
